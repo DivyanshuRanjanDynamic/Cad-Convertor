@@ -41,6 +41,7 @@ from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_Ind
 from OCP.gp import gp_Ax3, gp_Dir, gp_Lin, gp_Pnt, gp_Pnt2d, gp_Trsf, gp_Vec
 
 import cnc_model
+import face_mesh
 
 Vec3 = Tuple[float, float, float]
 
@@ -240,9 +241,10 @@ def _axial_extent(face_wrapped, origin: Vec3, axis: Vec3) -> Tuple[float, float]
 def _detect_holes(
     concave_cyls: List[Tuple[int, Any, Dict[str, Any]]],
     caster: _RayCaster,
-) -> Tuple[List[Dict[str, Any]], set, Optional[float]]:
+) -> Tuple[List[Dict[str, Any]], set, Optional[float], List[Dict[str, Any]]]:
     """Merge split concave cylinders; full circles become holes, partial arcs
-    are internal corner radii. Returns (holes, hole face indices, min radius)."""
+    are internal corner radii. Returns (holes, hole face indices, min radius,
+    radii). Each hole and radius carries its OCCT faces in "faceShapes"."""
     groups: List[Dict[str, Any]] = []
     for idx, face, info in concave_cyls:
         for g in groups:
@@ -260,12 +262,14 @@ def _detect_holes(
             })
 
     holes: List[Dict[str, Any]] = []
+    radii: List[Dict[str, Any]] = []
     hole_faces = set()
     min_internal_radius: Optional[float] = None
     for g in groups:
         if g["span"] < FULL_CIRCLE_SHARE * 2 * math.pi:
             r = g["radius"]
             min_internal_radius = r if min_internal_radius is None else min(min_internal_radius, r)
+            radii.append({"radiusMm": round(r, 3), "faceShapes": [f for _, f in g["members"]]})
             continue
 
         t_min, t_max = math.inf, -math.inf
@@ -286,10 +290,11 @@ def _detect_holes(
             "depthMm": round(depth, 3),
             "through": open_pos and open_neg,
             "axis": _direction_label(g["dir"]) or _direction_label(neg),
+            "faceShapes": [f for _, f in g["members"]],
         })
         for idx, _ in g["members"]:
             hole_faces.add(idx)
-    return holes, hole_faces, min_internal_radius
+    return holes, hole_faces, min_internal_radius, radii
 
 
 def _detect_turning(
@@ -317,16 +322,20 @@ def _detect_turning(
     for origin, axis, _ in candidates[:5]:
         revolved = 0.0
         has_outer = False
-        for f in faces:
+        turned: List[int] = []
+        for f_idx, f in enumerate(faces):
             info = f["info"]
             if info["type"] == "plane":
                 if abs(_dot(info["dir"], axis)) > PARALLEL_COS and _plane_is_revolved(f["face"], origin, axis):
                     revolved += f["area"]
+                    turned.append(f_idx)
             elif info["type"] == "sphere":
                 if _dist_point_to_line(info["origin"], origin, axis) < AXIS_TOL_MM:
                     revolved += f["area"]
+                    turned.append(f_idx)
             elif _is_coaxial(info, origin, axis):
                 revolved += f["area"]
+                turned.append(f_idx)
                 if info["type"] == "cylinder" and not f["concave"]:
                     has_outer = True
         # A lathe needs an outer revolved surface to grip and turn.
@@ -334,7 +343,7 @@ def _detect_turning(
             continue
         fraction = revolved / total_area if total_area > 0 else 0.0
         if best is None or fraction > best["fraction"]:
-            best = {"fraction": fraction, "origin": origin, "axis": axis, "revolved": revolved}
+            best = {"fraction": fraction, "origin": origin, "axis": axis, "revolved": revolved, "faces": turned}
 
     if best is None:
         return None
@@ -355,6 +364,7 @@ def _detect_turning(
         "maxDiameterMm": round(2 * radius, 3),
         "lengthMm": round(bb.zlen, 3),
         "nonTurnedAreaMm2": round(total_area - best["revolved"], 2),
+        "faceIndexes": best["faces"],
     }
 
 
@@ -402,7 +412,7 @@ def _concave_plane_edges(shape_wrapped, face_map, faces: List[Dict[str, Any]]) -
         d1 = _unit(_add_scaled(to_c1, t, -_dot(to_c1, t)))
         # Face 1 extends to the side face 2 looks at → the corner is inside.
         if d1 is not None and _dot(d1, n2) > 1e-3:
-            out.append({"normals": [_direction_label(n1), _direction_label(n2)]})
+            out.append({"normals": [_direction_label(n1), _direction_label(n2)], "faceIndexes": idxs})
     return out
 
 
@@ -425,6 +435,11 @@ def extract_cnc_geometry(workplane: cq.Workplane) -> Dict[str, Any]:
     face_count = face_map.Extent()
 
     caster = _RayCaster(shape_wrapped)
+    # Face ids shared with the viewer's mesh: numbered on the whole imported shape (P5-02)
+    whole_map = face_mesh.face_index_map(face_mesh.whole_shape(workplane))
+
+    def ids(shapes) -> List[int]:
+        return sorted({i for i in (face_mesh.face_id(whole_map, f) for f in shapes) if i is not None})
 
     faces: List[Dict[str, Any]] = []
     total_area = 0.0
@@ -452,7 +467,9 @@ def extract_cnc_geometry(workplane: cq.Workplane) -> Dict[str, Any]:
         if f["concave"]:
             concave_cyls.append((idx, f["face"], f["info"]))
 
-    holes, hole_faces, min_internal_radius = _detect_holes(concave_cyls, caster)
+    holes, hole_faces, min_internal_radius, radii = _detect_holes(concave_cyls, caster)
+    for h in holes + radii:
+        h["faces"] = ids(h.pop("faceShapes"))
 
     # Accessibility per sample point for the 3-axis setup planner.
     sample_access: List[Dict[str, Any]] = []
@@ -474,10 +491,16 @@ def extract_cnc_geometry(workplane: cq.Workplane) -> Dict[str, Any]:
                     reachable.append(name)
                     if c > FLOOR_COS:
                         floor.append(name)
-            sample_access.append({"directions": reachable, "floorDirections": floor, "areaMm2": share})
+            sample_access.append({
+                "directions": reachable,
+                "floorDirections": floor,
+                "areaMm2": share,
+                "faces": ids([f["face"]]),
+            })
 
     # Local wall thickness: inward ray from each face to the opposite skin.
     min_wall: Optional[float] = None
+    thin_wall_faces: List[int] = []
     for f in faces:
         if not f["samples"]:
             continue
@@ -491,10 +514,16 @@ def extract_cnc_geometry(workplane: cq.Workplane) -> Dict[str, Any]:
         if hit_n is None or _dot(hit_n, n) > -0.9:
             continue  # exited through an adjacent face, not the opposite wall
         thickness = w + RAY_OFFSET_MM
-        min_wall = thickness if min_wall is None else min(min_wall, thickness)
+        if min_wall is None or thickness < min_wall:
+            min_wall = thickness
+            thin_wall_faces = ids([f["face"], hit_face])
 
     turning = _detect_turning(solid, faces, total_area)
+    if turning:
+        turning["faces"] = ids(faces[i]["face"] for i in turning.pop("faceIndexes"))
     concave_edges = _concave_plane_edges(shape_wrapped, face_map, faces)
+    for e in concave_edges:
+        e["faces"] = ids(faces[i]["face"] for i in e.pop("faceIndexes"))
 
     return {
         "volumeMm3": volume,
@@ -506,6 +535,8 @@ def extract_cnc_geometry(workplane: cq.Workplane) -> Dict[str, Any]:
         "holes": holes,
         "minInternalRadiusMm": round(min_internal_radius, 3) if min_internal_radius is not None else None,
         "minWallThicknessMm": round(min_wall, 3) if min_wall is not None else None,
+        "thinWallFaces": thin_wall_faces,
+        "radii": radii,
         "concaveEdges": concave_edges,
         "turning": turning,
     }
@@ -527,7 +558,9 @@ def analyze_step_cnc(step_bytes: bytes) -> Dict[str, Any]:
         shape = cq.importers.importStep(step_path)
         if shape is None or shape.val() is None:
             raise ValueError("STEP file could not be parsed. Ensure it is a valid AP214/AP242 file.")
-        return analyze_cnc_workplane(shape)
+        report = analyze_cnc_workplane(shape)
+        report["faceMesh"] = face_mesh.mesh_payload(shape)
+        return report
     finally:
         try:
             os.unlink(step_path)

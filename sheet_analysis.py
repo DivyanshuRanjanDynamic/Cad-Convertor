@@ -28,6 +28,7 @@ from OCP.TopoDS import TopoDS
 from OCP.TopTools import TopTools_IndexedMapOfShape
 
 import cnc_analysis
+import face_mesh
 
 VERSION = "sheet-1"
 # A hole counts as a sheet through-hole when its depth is within this band of t
@@ -86,6 +87,34 @@ def _group_holes(holes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [{"diameterMm": d, "count": n} for d, n in sorted(counts.items())]
 
 
+def _face_features(whole_map, sheet_holes, all_holes, cylinders) -> List[Dict[str, Any]]:
+    """Holes and bends for the viewer's Features view, as whole-shape face ids
+    (P5-02). A bend is the coaxial pair of partial cylinders (inside and outside
+    radius) that no hole uses."""
+    def ids(shapes) -> List[int]:
+        return sorted({i for i in (face_mesh.face_id(whole_map, f) for f in shapes) if i is not None})
+
+    out: List[Dict[str, Any]] = []
+    for h in sheet_holes:
+        out.append({"kind": "hole", "label": f"Hole Ø{h['diameterMm']:.1f}", "faces": ids(h["faceShapes"])})
+    in_holes = {i for h in all_holes for i in ids(h["faceShapes"])}
+    groups: List[Dict[str, Any]] = []
+    for fw, info in cylinders:
+        fid = face_mesh.face_id(whole_map, fw)
+        if fid is None or fid in in_holes:
+            continue
+        for g in groups:
+            if cnc_analysis._is_coaxial(info, g["origin"], g["dir"]):
+                g["faces"].append(fid)
+                g["radius"] = min(g["radius"], info["radius"])
+                break
+        else:
+            groups.append({"origin": info["origin"], "dir": info["dir"], "radius": info["radius"], "faces": [fid]})
+    for g in groups:
+        out.append({"kind": "bend", "label": f"Bend, inside R{g['radius']:.2f}", "faces": sorted(g["faces"])})
+    return [f for f in out if f["faces"]]
+
+
 def analyze_sheet_workplane(
     workplane: cq.Workplane,
     bends: List[Dict[str, Any]],
@@ -111,6 +140,7 @@ def analyze_sheet_workplane(
     inner_wires = 0
     planar_faces = []
     concave_cyls = []
+    cylinders = []
     for i in range(1, face_map.Extent() + 1):
         fw = TopoDS.Face_s(face_map.FindKey(i))
         face = cq.Face(fw)
@@ -121,6 +151,7 @@ def analyze_sheet_workplane(
             planar_faces.append((fw, area))
             inner_wires += len(face.innerWires())
         elif info["type"] == "cylinder":
+            cylinders.append((fw, info))
             samples = cnc_analysis._sample_face(fw, 1)
             if cnc_analysis._concave_cylinder(fw, info, samples):
                 concave_cyls.append((i, fw, info))
@@ -141,9 +172,12 @@ def analyze_sheet_workplane(
         )
     cut_length = max(0.0, edge_area) / t
 
-    holes, _, _ = cnc_analysis._detect_holes(concave_cyls, caster)
+    holes, _, _, _ = cnc_analysis._detect_holes(concave_cyls, caster)
     lo, hi = HOLE_DEPTH_BAND
     sheet_holes = [h for h in holes if lo * t <= h["depthMm"] <= hi * t]
+
+    whole_map = face_mesh.face_index_map(face_mesh.whole_shape(workplane))
+    features = _face_features(whole_map, sheet_holes, holes, cylinders)
 
     bb = solid.BoundingBox()
     bend_rows = [
@@ -169,6 +203,7 @@ def analyze_sheet_workplane(
         "boundingBox": {"x": _round(bb.xlen), "y": _round(bb.ylen), "z": _round(bb.zlen)},
         "isFlat": len(bend_rows) == 0,
         "bodyCount": len(solids),
+        "faceFeatures": features,
         "analysisMs": int((time.perf_counter() - t0) * 1000),
     }
 
@@ -185,7 +220,9 @@ def analyze_step_sheet(
         shape = cq.importers.importStep(step_path)
         if shape is None or shape.val() is None:
             raise ValueError("STEP file could not be parsed. Ensure it is a valid AP214/AP242 file.")
-        return analyze_sheet_workplane(shape, detect_bends(shape))
+        report = analyze_sheet_workplane(shape, detect_bends(shape))
+        report["faceMesh"] = face_mesh.mesh_payload(shape)
+        return report
     finally:
         try:
             os.unlink(step_path)

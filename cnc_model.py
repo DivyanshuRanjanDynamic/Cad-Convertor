@@ -231,12 +231,16 @@ def count_tools(holes: Sequence[Dict[str, Any]], min_internal_radius_mm: Optiona
     return tools
 
 
-def count_sharp_internal_corners(concave_edges: Sequence[Dict[str, Any]], directions: Sequence[str]) -> int:
+def sharp_internal_corners(concave_edges: Sequence[Dict[str, Any]], directions: Sequence[str]) -> List[Dict[str, Any]]:
     """A concave plane/plane edge can only be cut sharp when one of its faces is
     a floor for some setup (the tool's end cuts it). Otherwise the corner is
     parallel to every tool axis and is left with the cutter radius."""
     used = set(directions)
-    return sum(1 for e in concave_edges if not any(n in used for n in e["normals"] if n))
+    return [e for e in concave_edges if not any(n in used for n in e["normals"] if n)]
+
+
+def count_sharp_internal_corners(concave_edges: Sequence[Dict[str, Any]], directions: Sequence[str]) -> int:
+    return len(sharp_internal_corners(concave_edges, directions))
 
 
 # ── Machining time ────────────────────────────────────────────────────────────
@@ -330,13 +334,15 @@ def estimate_programming_time(setups: int, face_count: int, hole_groups: int) ->
 # ── DFM ───────────────────────────────────────────────────────────────────────
 
 def _issue(code: str, severity: str, message: str, fix: str, blocking: bool = False,
-           feature: Optional[str] = None) -> Dict[str, Any]:
+           feature: Optional[str] = None, faces: Sequence[int] = ()) -> Dict[str, Any]:
     issue = {
         "code": code,
         "severity": severity,
         "message": message,
         "fixSuggestion": fix,
         "blocking": blocking,
+        # Whole-shape face ids the viewer highlights; empty = the whole part (P5-02)
+        "faces": sorted(set(faces)),
     }
     if feature:
         issue["affectedFeature"] = feature
@@ -354,7 +360,11 @@ def run_cnc_dfm(
     total_area_mm2: float,
     body_count: int,
     stock: Optional[Dict[str, Any]],
+    faces: Optional[Dict[str, Sequence[int]]] = None,
 ) -> List[Dict[str, Any]]:
+    """`faces` (optional): whole-shape face ids for "tightRadius", "sharpCorners",
+    "thinWall" and "undercut"; each hole carries its own "faces"."""
+    faces = faces or {}
     issues: List[Dict[str, Any]] = []
 
     if body_count > 1:
@@ -400,6 +410,7 @@ def run_cnc_dfm(
             f"{share * 100:.1f}% of the surface cannot be reached from any 3-axis direction (undercuts).",
             "Remove undercuts, use T-slot cutters, or accept 5-axis pricing.",
             feature="undercut",
+            faces=faces.get("undercut", ()),
         ))
 
     for h in holes:
@@ -411,6 +422,7 @@ def run_cnc_dfm(
                 f"Ø{d:.2f} mm hole is below standard drill sizes.",
                 "Use Ø1 mm or larger, or specify EDM drilling.",
                 feature="hole",
+                faces=h.get("faces", ()),
             ))
         if ratio > 10:
             issues.append(_issue(
@@ -418,6 +430,7 @@ def run_cnc_dfm(
                 f"Ø{d:.1f} mm hole is {ratio:.1f}× diameter deep — needs gun drilling.",
                 "Keep hole depth under 10× diameter or step the diameter.",
                 feature="hole",
+                faces=h.get("faces", ()),
             ))
         elif ratio > 6:
             issues.append(_issue(
@@ -425,6 +438,7 @@ def run_cnc_dfm(
                 f"Ø{d:.1f} mm hole is {ratio:.1f}× diameter deep; peck drilling adds time.",
                 "Keep hole depth under 6× diameter where possible.",
                 feature="hole",
+                faces=h.get("faces", ()),
             ))
 
     if min_internal_radius_mm is not None and min_internal_radius_mm < 1.0:
@@ -433,6 +447,7 @@ def run_cnc_dfm(
             f"Internal radius of {min_internal_radius_mm:.2f} mm needs a very small cutter.",
             "Increase internal corner radii to ≥ 1/3 of pocket depth (min 1 mm).",
             feature="pocket",
+            faces=faces.get("tightRadius", ()),
         ))
 
     if sharp_internal_corners > 0:
@@ -441,6 +456,7 @@ def run_cnc_dfm(
             f"{sharp_internal_corners} sharp internal corner(s) cannot be cut by a rotating tool.",
             "Add a corner radius slightly larger than the cutter, or a dog-bone relief.",
             feature="pocket",
+            faces=faces.get("sharpCorners", ()),
         ))
 
     if min_wall_thickness_mm is not None:
@@ -451,6 +467,7 @@ def run_cnc_dfm(
                 "Keep metal walls ≥ 0.8 mm (≥ 1.5 mm for plastics).",
                 blocking=True,
                 feature="wall",
+                faces=faces.get("thinWall", ()),
             ))
         elif min_wall_thickness_mm < 0.8:
             issues.append(_issue(
@@ -458,12 +475,51 @@ def run_cnc_dfm(
                 f"Wall thickness of {min_wall_thickness_mm:.2f} mm risks chatter and deflection.",
                 "Keep metal walls ≥ 0.8 mm (≥ 1.5 mm for plastics).",
                 feature="wall",
+                faces=faces.get("thinWall", ()),
             ))
 
     return issues
 
 
 # ── Orchestration ─────────────────────────────────────────────────────────────
+
+def _union(rows: Sequence[Dict[str, Any]]) -> List[int]:
+    return sorted({f for r in rows for f in r.get("faces", ())})
+
+
+def _issue_faces(geom: Dict[str, Any], sharp_edges: Sequence[Dict[str, Any]]) -> Dict[str, List[int]]:
+    """Face ids behind each CNC issue (P5-02; Q5 of the phase 5 plan)."""
+    radii = geom.get("radii", [])
+    smallest = min((r["radiusMm"] for r in radii), default=None)
+    return {
+        "tightRadius": _union([r for r in radii if smallest is not None and abs(r["radiusMm"] - smallest) < 1e-3]),
+        "sharpCorners": _union(sharp_edges),
+        "thinWall": list(geom.get("thinWallFaces", [])),
+        "undercut": _union([s for s in geom.get("sampleAccess", []) if not s["directions"]]),
+    }
+
+
+def face_features(
+    geom: Dict[str, Any], process: str, sharp_edges: Sequence[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """What the viewer's Features view colours: kind, a short label, face ids."""
+    out: List[Dict[str, Any]] = []
+    for h in geom.get("holes", []):
+        through = ", through" if h.get("through") else ""
+        out.append({
+            "kind": "hole",
+            "label": f"Hole Ø{h['diameterMm']:.1f}, {h['depthMm']:.1f} mm deep{through}",
+            "faces": list(h.get("faces", [])),
+        })
+    for r in geom.get("radii", []):
+        out.append({"kind": "corner", "label": f"Internal radius R{r['radiusMm']:.2f}", "faces": list(r.get("faces", []))})
+    for e in sharp_edges:
+        out.append({"kind": "corner", "label": "Sharp internal corner", "faces": list(e.get("faces", []))})
+    turning = geom.get("turning")
+    if process == "cnc_turning" and turning and turning.get("faces"):
+        out.append({"kind": "turned", "label": "Turned surface", "faces": list(turning["faces"])})
+    return [f for f in out if f["faces"]]
+
 
 def build_cnc_report(geom: Dict[str, Any]) -> Dict[str, Any]:
     """Turn extracted geometry facts into the /analyze-cnc response body.
@@ -512,9 +568,10 @@ def build_cnc_report(geom: Dict[str, Any]) -> Dict[str, Any]:
         setup_directions = setups_info["directions"]
         non_turned_area = 0.0
 
-    sharp_corners = 0
+    sharp_edges: List[Dict[str, Any]] = []
     if process != "cnc_turning":
-        sharp_corners = count_sharp_internal_corners(geom.get("concaveEdges", []), setup_directions)
+        sharp_edges = sharp_internal_corners(geom.get("concaveEdges", []), setup_directions)
+    sharp_corners = len(sharp_edges)
 
     removed = max(0.0, stock["volumeMm3"] - volume) if stock else 0.0
     tools = count_tools(holes, geom.get("minInternalRadiusMm"))
@@ -542,6 +599,7 @@ def build_cnc_report(geom: Dict[str, Any]) -> Dict[str, Any]:
         area,
         geom.get("bodyCount", 1),
         stock,
+        faces=_issue_faces(geom, sharp_edges),
     )
 
     return {
@@ -583,4 +641,5 @@ def build_cnc_report(geom: Dict[str, Any]) -> Dict[str, Any]:
         "handlingTimePerPartMin": estimate_handling_time(setups),
         "programmingTimeMin": estimate_programming_time(setups, geom["faceCount"], len(hole_groups)),
         "dfm": dfm,
+        "faceFeatures": face_features(geom, process, sharp_edges),
     }

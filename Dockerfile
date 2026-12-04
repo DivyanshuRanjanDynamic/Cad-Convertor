@@ -7,7 +7,7 @@ FROM cadquery/cadquery:latest
 LABEL org.opencontainers.image.title="mechhub-cad-converter"
 LABEL org.opencontainers.image.description="STEP → STL conversion API — FastAPI + CadQuery/OCCT"
 LABEL org.opencontainers.image.vendor="MechHub"
-LABEL org.opencontainers.image.version="1.1.0"
+LABEL org.opencontainers.image.version="1.2.0"
 
 # ── Environment ─────────────────────────────────────────────────────────────
 # IMPORTANT: We must use the 'cq' conda environment's bin for everything.
@@ -35,7 +35,7 @@ WORKDIR /app
 
 # Copy application code and ensure the 'cq' user owns it.
 # The base image provides the 'cq' user for secure execution.
-COPY --chown=cq:cq main.py cnc_analysis.py cnc_model.py sheet_analysis.py print_analysis.py service_auth.py convert_access.py ./
+COPY --chown=cq:cq main.py cnc_analysis.py cnc_model.py sheet_analysis.py print_analysis.py service_auth.py convert_access.py face_mesh.py ./
 
 # Switch to non-privileged user for runtime security.
 USER cq
