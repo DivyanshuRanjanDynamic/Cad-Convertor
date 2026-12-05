@@ -28,7 +28,7 @@ import time
 import traceback
 import uuid
 from contextlib import asynccontextmanager
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from typing import Optional, List, Dict, Any, Tuple
 
 import cadquery as cq
@@ -1665,6 +1665,9 @@ class ConversionJobStore:
     with an in-memory thread-safe dictionary fallback for local development.
     """
 
+    # The memory copy holds results (base64 STL); keep only the newest jobs (P6-07)
+    MEMORY_JOBS = 50
+
     def __init__(self):
         self._memory_store: Dict[str, Dict[str, Any]] = {}
         self._lock = Lock()
@@ -1723,6 +1726,7 @@ class ConversionJobStore:
 
         with self._lock:
             self._memory_store[job_id] = job_data.copy()
+            self._evict()
 
         if self._db:
             try:
@@ -1743,6 +1747,7 @@ class ConversionJobStore:
             else:
                 current = updates.copy()
                 self._memory_store[job_id] = current
+                self._evict()
 
         if self._db:
             try:
@@ -1751,6 +1756,11 @@ class ConversionJobStore:
                 print(f"[JobStore] Error updating job in Firestore: {exc}")
 
         return current
+
+    def _evict(self):
+        """Drops the oldest jobs past MEMORY_JOBS (dicts keep insertion order). Lock held."""
+        while len(self._memory_store) > self.MEMORY_JOBS:
+            del self._memory_store[next(iter(self._memory_store))]
 
     @property
     def mode(self) -> str:
@@ -1852,6 +1862,9 @@ async def _read_step_upload(file: UploadFile) -> Tuple[str, bytes]:
             detail=f'Unsupported file type "{ext}". Please upload a .step or .stp file.',
         )
 
+    # Starlette spooled the part to disk; refuse an oversize one before reading it into memory (P6-07)
+    if (file.size or 0) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File too large. Maximum is 100 MB.")
     content = await file.read()
     if len(content) == 0:
         raise HTTPException(status_code=400, detail="Empty file received.")
@@ -1942,10 +1955,20 @@ def get_job_status(job_id: str, authorization: Optional[str] = Header(default=No
     return JSONResponse(content={k: v for k, v in job.items() if k not in _PRIVATE_JOB_FIELDS})
 
 
+# At most this many analyses run at once (P6-07). The slot is held in the worker
+# thread, so a request the caller abandons still counts until its work stops.
+ANALYSIS_SLOTS = BoundedSemaphore(max(1, int(os.getenv("ANALYSIS_CONCURRENCY", "2"))))
+
+
+def _bounded(fn, *args):
+    with ANALYSIS_SLOTS:
+        return fn(*args)
+
+
 async def _run_cnc_analysis(filename: str, content: bytes) -> JSONResponse:
     try:
         # OCCT work is CPU-bound — keep it off the event loop.
-        result = await run_in_threadpool(analyze_step_cnc, content)
+        result = await run_in_threadpool(_bounded, analyze_step_cnc, content)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
@@ -2022,7 +2045,7 @@ async def _fetch_for_analysis(body: AnalyzeCncUrlRequest, allowed: set, label: s
 async def _run_analysis(label: str, filename: str, fn, *args) -> JSONResponse:
     try:
         # OCCT / mesh work is CPU-bound — keep it off the event loop.
-        result = await run_in_threadpool(fn, *args)
+        result = await run_in_threadpool(_bounded, fn, *args)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:

@@ -23,6 +23,7 @@ VERSION = "print-1"
 OVERHANG_COS = math.cos(math.radians(45))  # steeper than 45° from vertical needs support
 BED_CONTACT_MM = 0.2                       # faces within one layer of the bed sit on it
 MAX_TRIANGLES = 3_000_000
+TOO_DETAILED = "Mesh is too detailed to price instantly."
 
 Vec3 = Tuple[float, float, float]
 Triangle = Tuple[Vec3, Vec3, Vec3]
@@ -35,7 +36,7 @@ def parse_stl(data: bytes) -> List[Triangle]:
         (count,) = struct.unpack_from("<I", data, 80)
         if 84 + 50 * count == len(data):
             if count > MAX_TRIANGLES:
-                raise ValueError("Mesh is too detailed to price instantly.")
+                raise ValueError(TOO_DETAILED)
             tris: List[Triangle] = []
             for i in range(count):
                 v = struct.unpack_from("<9f", data, 84 + 50 * i + 12)
@@ -47,6 +48,8 @@ def parse_stl(data: bytes) -> List[Triangle]:
         parts = line.strip().split()
         if len(parts) == 4 and parts[0].lower() == "vertex":
             verts.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            if len(verts) > 3 * MAX_TRIANGLES:  # same cap as binary STL (P6-07)
+                raise ValueError(TOO_DETAILED)
     if len(verts) < 3:
         raise ValueError("STL file contains no triangles.")
     return [(verts[i], verts[i + 1], verts[i + 2]) for i in range(0, len(verts) - 2, 3)]
@@ -66,6 +69,9 @@ def parse_obj(data: bytes) -> List[Triangle]:
             for token in parts[1:]:
                 i = int(token.split("/")[0])
                 idx.append(i - 1 if i > 0 else len(verts) + i)
+            # One short "f" line can name a vertex thousands of times, so cap before fanning out (P6-07)
+            if len(tris) + len(idx) - 2 > MAX_TRIANGLES:
+                raise ValueError(TOO_DETAILED)
             for k in range(1, len(idx) - 1):  # fan-triangulate polygons
                 tris.append((verts[idx[0]], verts[idx[k]], verts[idx[k + 1]]))
     if not tris:

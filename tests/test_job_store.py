@@ -99,6 +99,18 @@ class JobStoreAcrossReplicasTest(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertIn(body["jobStore"], ("firestore", "memory"))
 
+    def test_memory_copy_keeps_only_the_newest_jobs(self):
+        # P6-07 audit: finished jobs (base64 STL) were held in memory forever
+        store = main.ConversionJobStore()
+        store._db = None
+        cap = main.ConversionJobStore.MEMORY_JOBS
+        for i in range(cap + 50):
+            store.create_job(f"j{i}", "p.step", 1, owner="service")
+            store.update_job(f"j{i}", {"status": "done", "result": {"stl": "A" * 10}})
+        self.assertEqual(len(store._memory_store), cap)
+        self.assertIsNone(store.get_job("j0"))
+        self.assertEqual(store.get_job(f"j{cap + 49}")["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()
