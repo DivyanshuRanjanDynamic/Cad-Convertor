@@ -21,6 +21,15 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # We switch to root only to perform the installation and fix permissions.
 USER root
 
+# Tesseract reads page orientation for PDF drawings (P7-02). Debian 10 (buster) is
+# end-of-life, so its packages now live on archive.debian.org.
+RUN echo "deb http://archive.debian.org/debian buster main" > /etc/apt/sources.list \
+    && echo "deb http://archive.debian.org/debian-security buster/updates main" >> /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/* \
+    && apt-get -o Acquire::Check-Valid-Until=false update \
+    && apt-get install -y --no-install-recommends tesseract-ocr \
+    && rm -rf /var/lib/apt/lists/*
+
 # Install the web layer directly into the 'cq' environment.
 # Using 'python -m pip' ensures we use the interpreter in /opt/conda/envs/cq/bin.
 RUN python -m pip install --no-cache-dir \
@@ -28,14 +37,15 @@ RUN python -m pip install --no-cache-dir \
     uvicorn[standard]==0.29.0 \
     python-multipart==0.0.9 \
     google-cloud-firestore==2.16.0 \
-    boto3==1.34.100
+    boto3==1.34.100 \
+    pymupdf==1.24.11
 
 # ── Application Setup ────────────────────────────────────────────────────────
 WORKDIR /app
 
 # Copy application code and ensure the 'cq' user owns it.
 # The base image provides the 'cq' user for secure execution.
-COPY --chown=cq:cq main.py cnc_analysis.py cnc_model.py sheet_analysis.py print_analysis.py service_auth.py convert_access.py face_mesh.py split_step.py ./
+COPY --chown=cq:cq main.py cnc_analysis.py cnc_model.py sheet_analysis.py print_analysis.py service_auth.py convert_access.py face_mesh.py split_step.py drawing_ingest.py ./
 
 # Switch to non-privileged user for runtime security.
 USER cq

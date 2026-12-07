@@ -47,6 +47,7 @@ from cnc_analysis import analyze_step_cnc
 from print_analysis import analyze_print_file
 from sheet_analysis import analyze_sheet_workplane, analyze_step_sheet
 from split_step import split_step
+from drawing_ingest import ingest_drawing
 from service_auth import require_service_token, validate_file_url, fetch_file
 from convert_access import SERVICE_CALLER, ConvertQuota, RequireCallerMiddleware, authorize_convert
 
@@ -2238,3 +2239,17 @@ async def split_step_from_url(body: AnalyzeCncUrlRequest) -> JSONResponse:
     with a count. 422 for a single body or too many distinct parts."""
     content = await _fetch_for_analysis(body, ACCEPTED_EXTENSIONS, "splitting into parts")
     return await _run_analysis("split-step", body.fileName, split_step, content)
+
+
+@app.post(
+    "/internal/drawing-ingest",
+    tags=["drawings"],
+    dependencies=[Depends(require_service_token)],
+)
+async def drawing_ingest_from_url(body: AnalyzeCncUrlRequest) -> JSONResponse:
+    """A PDF engineering drawing, every page turned upright (service token required):
+    rotation applied, upright image, high-resolution tiles, text with positions,
+    linework box, and an upright copy of the PDF. 422 for an encrypted PDF, more
+    than 10 pages or over 20 MB (P7-02)."""
+    content = await _fetch_for_analysis(body, {".pdf"}, "reading drawings")
+    return await _run_analysis("drawing-ingest", body.fileName, ingest_drawing, content)
