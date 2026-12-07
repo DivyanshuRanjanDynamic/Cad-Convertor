@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 from cnc_analysis import analyze_step_cnc
 from print_analysis import analyze_print_file
 from sheet_analysis import analyze_sheet_workplane, analyze_step_sheet
+from split_step import split_step
 from service_auth import require_service_token, validate_file_url, fetch_file
 from convert_access import SERVICE_CALLER, ConvertQuota, RequireCallerMiddleware, authorize_convert
 
@@ -1551,6 +1552,54 @@ def _exact_bounding_box(shape) -> Dict[str, float]:
     return {"x": round(x1 - x0, 3), "y": round(y1 - y0, 3), "z": round(z1 - z0, 3)}
 
 
+def _solid_bounding_box(solid) -> Dict[str, float]:
+    """Exact B-rep bounding box of one solid (see _exact_bounding_box)."""
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.Bnd import Bnd_Box
+
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(solid.wrapped, box, False, False)
+    x0, y0, z0, x1, y1, z1 = box.Get()
+    return {"x": round(x1 - x0, 3), "y": round(y1 - y0, 3), "z": round(z1 - z0, 3)}
+
+
+def _bodies(shape, triangle_count: int) -> List[Dict[str, Any]]:
+    """Each solid in a multi-body STEP (an assembly or a multi-body part), so buyers
+    can see the separate parts their design is made of. Empty for a single body.
+
+    Call after the STL export: the faces then carry the triangulation the STL was
+    written from. The STL lists faces solid by solid in this same order, so each
+    body's triangles are one run: triangleStart/triangleCount locate it in the STL.
+    If the counts don't add up (loose faces or shells besides the solids) the runs
+    are left out and only the sizes are returned.
+    """
+    from OCP.BRep import BRep_Tool
+    from OCP.TopLoc import TopLoc_Location
+
+    solids = shape.solids().vals()
+    if len(solids) < 2:
+        return []
+    bodies: List[Dict[str, Any]] = []
+    start = 0
+    for i, solid in enumerate(solids):
+        count = 0
+        for face in solid.Faces():
+            tri = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())
+            count += tri.NbTriangles() if tri is not None else 0
+        bodies.append({
+            "index": i,
+            "boundingBox": _solid_bounding_box(solid),
+            "volumeMm3": round(solid.Volume(), 1),
+            "triangleStart": start,
+            "triangleCount": count,
+        })
+        start += count
+    if start != triangle_count:
+        for body in bodies:
+            del body["triangleStart"], body["triangleCount"]
+    return bodies
+
+
 def _count_triangles(stl_bytes: bytes) -> int:
     """Parse STL header to extract triangle count. Handles binary and ASCII."""
     if len(stl_bytes) < 84:
@@ -1627,6 +1676,7 @@ def _convert_step_to_stl(step_bytes: bytes) -> dict:
         )
 
         # ── Feature Extraction ───────────────────────────────────────────────
+        bodies = _bodies(shape, triangle_count)
         hole_features = _extract_hole_features(shape)
         # Use V2 bend detection by default for better reliability
         bend_features = _extract_bend_features_v2(shape)
@@ -1641,6 +1691,7 @@ def _convert_step_to_stl(step_bytes: bytes) -> dict:
             "bends": bend_features,
             "detectedThickness": thickness,
             "flatPattern": flat_pattern,
+            "bodies": bodies,
         }
 
     finally:
@@ -2174,3 +2225,16 @@ async def analyze_print_from_url(body: AnalyzeCncUrlRequest) -> JSONResponse:
     the bed + support volume for each of the six axis-up orientations."""
     content = await _fetch_for_analysis(body, PRINT_EXTENSIONS, "3D print costing")
     return await _run_analysis("analyze-print", body.fileName, analyze_print_file, body.fileName, content)
+
+
+@app.post(
+    "/internal/split-step",
+    tags=["conversion"],
+    dependencies=[Depends(require_service_token)],
+)
+async def split_step_from_url(body: AnalyzeCncUrlRequest) -> JSONResponse:
+    """One STEP per distinct body of a multi-body STEP (service token required), so
+    each can be added and priced as its own part. Identical bodies come back once,
+    with a count. 422 for a single body or too many distinct parts."""
+    content = await _fetch_for_analysis(body, ACCEPTED_EXTENSIONS, "splitting into parts")
+    return await _run_analysis("split-step", body.fileName, split_step, content)
