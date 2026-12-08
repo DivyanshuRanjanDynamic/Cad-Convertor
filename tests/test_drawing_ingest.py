@@ -120,3 +120,13 @@ def test_sha256_identifies_the_file():
     with open(CLAMPER, "rb") as f:
         data = f.read()
     assert ingest_drawing(data)["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+def test_upright_copy_drops_the_file_details():
+    doc = fitz.open(stream=_text_drawing(0), filetype="pdf")
+    doc.set_metadata({"author": "A. Buyer", "title": "Acme Ltd clamp", "creator": "Acme CAD"})
+    doc.set_xml_metadata("<x:xmpmeta xmlns:x='adobe:ns:meta/'>Acme Ltd</x:xmpmeta>")
+    result = ingest_drawing(doc.tobytes())
+    upright = fitz.open(stream=base64.b64decode(result["uprightPdf"]), filetype="pdf")
+    assert not any(upright.metadata.get(k) for k in ("author", "title", "creator", "subject", "keywords"))
+    assert "Acme" not in upright.get_xml_metadata()

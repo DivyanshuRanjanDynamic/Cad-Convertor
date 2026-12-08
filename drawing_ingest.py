@@ -299,6 +299,10 @@ def ingest_drawing(pdf_bytes: bytes) -> Dict[str, Any]:
 
         for page, info in zip(doc, pages):
             _set_upright(page, info["rotation"])
+        # MechMasters see this copy, so drop the author, title and other file details
+        # that can name the buyer (P7-09); what is drawn on the sheet stays
+        doc.set_metadata({})
+        doc.del_xml_metadata()
         upright_pdf = doc.tobytes(garbage=3, deflate=True)
     finally:
         doc.close()
