@@ -115,7 +115,7 @@ class FetchFileTest(unittest.TestCase):
 
 @unittest.skipIf(main is None, "CadQuery / OCP not installed")
 class CncEndpointsTest(unittest.TestCase):
-    ANALYSIS = {"version": "cnc-1", "process": {"recommended": "cnc_machining_3axis"},
+    ANALYSIS = {"version": "cnc-2", "process": {"recommended": "cnc_machining_3axis"},
                 "setups": {"count": 1}, "analysisMs": 5}
 
     def setUp(self):
@@ -135,7 +135,7 @@ class CncEndpointsTest(unittest.TestCase):
         self.assertEqual(self.client.post("/analyze-cnc", files=files).status_code, 401)
         res = self.client.post("/analyze-cnc", files=files, headers=self.auth)
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json()["version"], "cnc-1")
+        self.assertEqual(res.json()["version"], "cnc-2")
 
     def test_internal_endpoint_fetches_the_presigned_url(self):
         body = {"fileUrl": S3_URL, "fileName": "part.step"}
