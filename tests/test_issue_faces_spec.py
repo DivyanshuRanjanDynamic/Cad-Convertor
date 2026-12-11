@@ -78,13 +78,13 @@ class IssueFacesSpecTest(unittest.TestCase):
                 "a sharp-corner face outside the pocket (x -20 to 0) and the slot (x 29.4 on)",
             )
 
-    def test_tiny_deep_hole_is_small_and_deep_on_the_same_faces(self):
+    def test_tiny_deep_hole_is_micro_and_deep_on_the_same_faces(self):
         wp = cq.Workplane("XY").box(40, 40, 20).faces(">Z").workplane().hole(0.8, 12)
         found = self.check(wp, [
-            ("SMALL_HOLE", "warning", ["cylinder"]),
+            ("MICRO_HOLE", "warning", ["cylinder"]),
             ("DEEP_HOLE", "error", ["cylinder"]),
         ])
-        self.assertTrue(found["SMALL_HOLE"][0].isSame(found["DEEP_HOLE"][0]))
+        self.assertTrue(found["MICRO_HOLE"][0].isSame(found["DEEP_HOLE"][0]))
 
     def test_whole_part_issues_highlight_nothing(self):
         two = cq.Workplane("XY").box(20, 20, 20).union(

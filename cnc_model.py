@@ -17,7 +17,7 @@ import itertools
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-ANALYSIS_VERSION = "cnc-1"
+ANALYSIS_VERSION = "cnc-2"  # cnc-2: micro features (docs/micro-features-plan.md)
 
 # ── Stock catalogues (Indian market standard sizes, mm) ───────────────────────
 
@@ -68,6 +68,28 @@ DRILL_APPROACH_MIN = 0.08      # per hole: rapid, spot, retract
 PECK_DEPTH_RATIO = 3.0         # L/D beyond which peck drilling slows the feed
 MAX_DRILL_DIAMETER_MM = 20.0   # larger holes are helically interpolated → milled
 SMALL_TOOL_RADIUS_MM = 3.0     # internal radius below this forces small, slow cutters
+
+# ── Micro features (micro-features plan M-1) ──
+# Holes under Ø1 mm need micro-drills; internal radii under 0.5 mm need an end mill
+# under Ø1 mm. Both are tools a single part can use up, so the engine charges them.
+MICRO_DIAMETER_MM = 1.0
+MICRO_RADIUS_MM = 0.5
+EDM_DIAMETER_MM = 0.2          # below this no shop on the platform drills: suggest EDM
+MICRO_MAX_RPM = 20000.0
+MICRO_PECK_DIAMETERS = 0.5     # peck every 0.5 × D to clear chips
+MICRO_PECK_MIN = 0.03          # per peck: retract, dwell, re-enter
+MICRO_APPROACH_MIN = 0.1       # per hole: rapid, spot touch, retract
+MICRO_PROGRAMMING_MIN = 3.0    # extra CAM per micro size: peck cycles, tool proving (M-7)
+# Micro-drill cutting speed (m/min) and feed per rev as a fraction of the diameter
+MICRO_DRILL: Dict[str, Tuple[float, float]] = {
+    "aluminium": (60.0, 0.015),
+    "brass": (50.0, 0.015),
+    "copper": (40.0, 0.012),
+    "plastic": (60.0, 0.015),
+    "mild_steel": (25.0, 0.009),
+    "alloy_steel": (18.0, 0.008),
+    "stainless": (15.0, 0.006),
+}
 
 SETUP_BASE_MIN = 20.0          # per fixturing: vise/chuck, zeroing, first-article check
 SETUP_PER_TOOL_MIN = 3.0       # load tool, set length offset
@@ -245,9 +267,22 @@ def count_sharp_internal_corners(concave_edges: Sequence[Dict[str, Any]], direct
 
 # ── Machining time ────────────────────────────────────────────────────────────
 
-def _drilling_minutes(holes: Sequence[Dict[str, Any]], feed_mm_min: float) -> float:
+def _micro_drilling_minutes(d: float, depth_mm: float, group: str) -> float:
+    """One micro-hole: capped spindle, feed proportional to the diameter, frequent pecks."""
+    vc, feed_ratio = MICRO_DRILL[group]
+    rpm = min(MICRO_MAX_RPM, vc * 1000.0 / (math.pi * d))
+    feed = rpm * feed_ratio * d  # mm/min
+    pecks = math.ceil(depth_mm / (MICRO_PECK_DIAMETERS * d))
+    retract = pecks * (MICRO_PECK_MIN + (depth_mm / 2.0) / 3000.0)
+    return (depth_mm + 0.3 * d) / feed + retract + MICRO_APPROACH_MIN
+
+
+def _drilling_minutes(holes: Sequence[Dict[str, Any]], feed_mm_min: float, group: str = "aluminium") -> float:
     total = 0.0
     for h in drillable_holes(holes):
+        if 0 < h["diameterMm"] < MICRO_DIAMETER_MM:
+            total += _micro_drilling_minutes(h["diameterMm"], h["depthMm"], group)
+            continue
         d = max(h["diameterMm"], 0.1)
         depth = h["depthMm"] + 0.3 * d  # drill-point breakthrough / tip allowance
         ratio = h["depthMm"] / d
@@ -299,7 +334,7 @@ def estimate_machining_time(
             roughing = rough_volume_cm3 / rates["mill_mrr"]
             finishing = finish_area_cm2 / rates["mill_finish"] * radius_factor
 
-        drilling = _drilling_minutes(holes, rates["drill_feed"])
+        drilling = _drilling_minutes(holes, rates["drill_feed"], group)
         cutting = roughing + finishing + drilling + secondary
         overhead = cutting * NON_CUT_OVERHEAD
         tool_change = tool_changes * TOOL_CHANGE_MIN
@@ -325,10 +360,37 @@ def estimate_handling_time(setups: int) -> float:
     return round(setups * HANDLING_PER_SETUP_MIN, 2)
 
 
-def estimate_programming_time(setups: int, face_count: int, hole_groups: int) -> float:
-    """One-time CAM programming effort, capped for very complex parts."""
+def estimate_programming_time(setups: int, face_count: int, hole_groups: int, micro_sizes: int = 0) -> float:
+    """One-time CAM programming effort, capped for very complex parts; micro sizes add on top."""
     minutes = 15.0 + 5.0 * setups + 0.1 * face_count + 1.0 * hole_groups
-    return round(min(minutes, 180.0), 1)
+    return round(min(minutes, 180.0) + MICRO_PROGRAMMING_MIN * micro_sizes, 1)
+
+
+def micro_features(holes: Sequence[Dict[str, Any]], min_internal_radius_mm: Optional[float]) -> Optional[Dict[str, Any]]:
+    """Holes under Ø1 mm, grouped by diameter, and the micro end mill a tight radius needs.
+    None when the part has neither, so ordinary parts are unchanged."""
+    by_size: Dict[float, Dict[str, Any]] = {}
+    for h in holes:
+        d = h["diameterMm"]
+        if not 0 < d < MICRO_DIAMETER_MM:
+            continue
+        key = round(d, 2)
+        row = by_size.setdefault(key, {"diameterMm": key, "count": 0, "maxDepthToDiameter": 0.0})
+        row["count"] += 1
+        row["maxDepthToDiameter"] = round(max(row["maxDepthToDiameter"], h["depthMm"] / d), 2)
+    end_mill = None
+    if min_internal_radius_mm is not None and 0 < min_internal_radius_mm < MICRO_RADIUS_MM:
+        end_mill = {"minRadiusMm": round(min_internal_radius_mm, 3)}
+    if not by_size and end_mill is None:
+        return None
+    return {"holes": sorted(by_size.values(), key=lambda r: r["diameterMm"]), "endMill": end_mill}
+
+
+def micro_size_count(micro: Optional[Dict[str, Any]]) -> int:
+    """Distinct micro tools: one per micro-hole diameter, plus the micro end mill."""
+    if not micro:
+        return 0
+    return len(micro["holes"]) + (1 if micro["endMill"] else 0)
 
 
 # ── DFM ───────────────────────────────────────────────────────────────────────
@@ -413,17 +475,35 @@ def run_cnc_dfm(
             faces=faces.get("undercut", ()),
         ))
 
+    # Holes under Ø1 mm: one note per size, not per hole (micro-features plan M-9)
+    tiny: Dict[Tuple[str, float], List[Dict[str, Any]]] = {}
+    for h in holes:
+        d = h["diameterMm"]
+        if d < MICRO_DIAMETER_MM:
+            code = "SMALL_HOLE" if d < EDM_DIAMETER_MM else "MICRO_HOLE"
+            tiny.setdefault((code, round(d, 2)), []).append(h)
+    for (code, d), group in sorted(tiny.items(), key=lambda kv: kv[0][1]):
+        n = len(group)
+        what = f"{n} × Ø{d:.2f} mm holes" if n > 1 else f"Ø{d:.2f} mm hole"
+        hole_faces = [f for h in group for f in h.get("faces", ())]
+        if code == "SMALL_HOLE":
+            issues.append(_issue(
+                code, "warning",
+                f"{what} {'are' if n > 1 else 'is'} too small to drill.",
+                "Use Ø0.2 mm or larger, or specify EDM drilling.",
+                feature="hole", faces=hole_faces,
+            ))
+        else:
+            issues.append(_issue(
+                code, "warning",
+                f"{what} {'are' if n > 1 else 'is'} micro-drilled: special tools add to the price.",
+                "Use Ø1 mm or larger if the size isn't critical.",
+                feature="hole", faces=hole_faces,
+            ))
+
     for h in holes:
         d, depth = h["diameterMm"], h["depthMm"]
         ratio = depth / d if d > 0 else 0.0
-        if d < 1.0:
-            issues.append(_issue(
-                "SMALL_HOLE", "warning",
-                f"Ø{d:.2f} mm hole is below standard drill sizes.",
-                "Use Ø1 mm or larger, or specify EDM drilling.",
-                feature="hole",
-                faces=h.get("faces", ()),
-            ))
         if ratio > 10:
             issues.append(_issue(
                 "DEEP_HOLE", "error",
@@ -587,6 +667,7 @@ def build_cnc_report(geom: Dict[str, Any]) -> Dict[str, Any]:
         tools,
     )
     hole_groups = group_holes(holes)
+    micro = micro_features(holes, geom.get("minInternalRadiusMm"))
 
     dfm = run_cnc_dfm(
         process,
@@ -634,12 +715,15 @@ def build_cnc_report(geom: Dict[str, Any]) -> Dict[str, Any]:
             "minInternalRadiusMm": geom.get("minInternalRadiusMm"),
             "minWallThicknessMm": geom.get("minWallThicknessMm"),
             "sharpInternalCorners": sharp_corners,
+            **({"micro": micro} if micro else {}),
         },
         "toolCount": tools,
         "machiningTime": times,
         "setupTimeMin": estimate_setup_time(setups, tools),
         "handlingTimePerPartMin": estimate_handling_time(setups),
-        "programmingTimeMin": estimate_programming_time(setups, geom["faceCount"], len(hole_groups)),
+        "programmingTimeMin": estimate_programming_time(
+            setups, geom["faceCount"], len(hole_groups), micro_size_count(micro)
+        ),
         "dfm": dfm,
         "faceFeatures": face_features(geom, process, sharp_edges),
     }

@@ -104,6 +104,47 @@ class MachiningTimeTest(unittest.TestCase):
         self.assertGreater(slow, fast)
 
 
+class MicroFeatureTest(unittest.TestCase):
+    """Micro-features plan: holes under Ø1 mm and radii under 0.5 mm."""
+
+    PLATE = [{"diameterMm": d, "depthMm": depth, "through": True}
+             for d, depth in ((0.3, 1.8), (0.5, 1.9), (0.6, 1.95)) for _ in range(3)]
+
+    def test_plate_has_three_micro_sizes(self):
+        micro = cnc_model.micro_features(self.PLATE + [{"diameterMm": 3.4, "depthMm": 3, "through": True}], None)
+        self.assertEqual([(r["diameterMm"], r["count"]) for r in micro["holes"]], [(0.3, 3), (0.5, 3), (0.6, 3)])
+        self.assertEqual(micro["holes"][0]["maxDepthToDiameter"], 6.0)
+        self.assertIsNone(micro["endMill"])
+        self.assertEqual(cnc_model.micro_size_count(micro), 3)
+
+    def test_ordinary_part_has_none(self):
+        self.assertIsNone(cnc_model.micro_features([{"diameterMm": 3.4, "depthMm": 3, "through": True}], 2.0))
+        self.assertEqual(cnc_model.micro_size_count(None), 0)
+
+    def test_tight_radius_needs_a_micro_end_mill(self):
+        micro = cnc_model.micro_features([], 0.3)
+        self.assertEqual(micro, {"holes": [], "endMill": {"minRadiusMm": 0.3}})
+        self.assertIsNone(cnc_model.micro_features([], 0.5))
+
+    def test_micro_drilling_is_slower_and_ordinary_holes_unchanged(self):
+        t = cnc_model._micro_drilling_minutes(0.3, 1.8, "stainless")
+        self.assertGreater(t, 0.4)
+        self.assertLess(t, 0.7)
+        self.assertLess(cnc_model._micro_drilling_minutes(0.3, 1.8, "brass"), t)
+        ordinary = [{"diameterMm": 6.0, "depthMm": 20.0, "through": True}]
+        self.assertAlmostEqual(
+            cnc_model._drilling_minutes(ordinary, 60.0, "stainless"),
+            cnc_model._drilling_minutes(ordinary, 60.0, "aluminium"),
+        )
+        nine = cnc_model._drilling_minutes(self.PLATE, 60.0, "stainless")
+        self.assertGreater(nine, 3.0)
+        self.assertLess(nine, 5.5)
+
+    def test_programming_adds_three_minutes_per_micro_size(self):
+        base = cnc_model.estimate_programming_time(2, 25, 3)
+        self.assertEqual(cnc_model.estimate_programming_time(2, 25, 3, 3), round(base + 9.0, 1))
+
+
 class DfmTest(unittest.TestCase):
     def _dfm(self, **overrides):
         args = dict(
@@ -117,6 +158,26 @@ class DfmTest(unittest.TestCase):
 
     def test_clean_part_has_no_issues(self):
         self.assertEqual(self._dfm(), {})
+
+    def test_micro_hole_note_and_edm_below_0_2(self):
+        micro = self._dfm(holes=[{"diameterMm": 0.5, "depthMm": 1.5, "through": True}])
+        self.assertIn("special tools add to the price", micro["MICRO_HOLE"]["message"])
+        self.assertNotIn("SMALL_HOLE", micro)
+        tiny = self._dfm(holes=[{"diameterMm": 0.15, "depthMm": 0.5, "through": True}])
+        self.assertIn("EDM", tiny["SMALL_HOLE"]["fixSuggestion"])
+
+    def test_micro_holes_get_one_note_per_size(self):
+        hole = lambda d, faces: {"diameterMm": d, "depthMm": 1.8, "through": True, "faces": faces}
+        issues = cnc_model.run_cnc_dfm(
+            process="cnc_machining_3axis", bbox=(35, 35, 3),
+            holes=[hole(0.5, [1]), hole(0.5, [2]), hole(0.5, [3]), hole(0.3, [4])],
+            min_internal_radius_mm=None, min_wall_thickness_mm=None, sharp_internal_corners=0,
+            inaccessible_area_mm2=0.0, total_area_mm2=1000.0, body_count=1,
+            stock={"dimensionsMm": {"x": 40, "y": 40, "z": 8}},
+        )
+        micro = [i for i in issues if i["code"] == "MICRO_HOLE"]
+        self.assertEqual([i["message"].split(" mm")[0] for i in micro], ["Ø0.30", "3 × Ø0.50"])
+        self.assertEqual(micro[1]["faces"], [1, 2, 3])
 
     def test_deep_hole_and_thin_wall(self):
         issues = self._dfm(
