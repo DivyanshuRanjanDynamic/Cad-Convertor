@@ -78,6 +78,10 @@ EDM_DIAMETER_MM = 0.2          # below this no shop on the platform drills: sugg
 MICRO_MAX_RPM = 20000.0
 MICRO_PECK_DIAMETERS = 0.5     # peck every 0.5 × D to clear chips
 MICRO_PECK_MIN = 0.03          # per peck: retract, dwell, re-enter
+
+# Material left around a hole (DFM v2, docs/vendor-cam-dfm-plan.md C-5), as a share of diameter
+HOLE_WALL_MIN_RATIO = 0.5      # below: warning (to another hole: the smaller diameter)
+HOLE_WALL_ERROR_RATIO = 0.25   # hole-to-hole below this: error, breakthrough is likely
 MICRO_APPROACH_MIN = 0.1       # per hole: rapid, spot touch, retract
 MICRO_PROGRAMMING_MIN = 3.0    # extra CAM per micro size: peck cycles, tool proving (M-7)
 # Micro-drill cutting speed (m/min) and feed per rev as a fraction of the diameter
@@ -411,6 +415,87 @@ def _issue(code: str, severity: str, message: str, fix: str, blocking: bool = Fa
     return issue
 
 
+POCKET_DEPTH_RATIO = 4.0       # deeper than this × the largest end mill that fits: long-reach tool
+NARROW_SLOT_MM = 3.0           # narrower: small cutters, slow and fragile
+
+POCKET_NAMES = {
+    "POCKET_STD": "pocket", "POCKET_STEPPED": "stepped pocket", "POCKET_THROUGH": "through pocket",
+    "SLOT": "slot", "SHOULDER": "shoulder",
+}
+
+
+def _pocket_issues(pockets: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """DEEP_POCKET and NARROW_SLOT (vendor CAM plan C-5): both warnings.
+    The largest end mill that fits is limited by the width and by 2 × the
+    tightest corner radius; a pocket with neither measured is not checked."""
+    issues: List[Dict[str, Any]] = []
+    for pk in pockets:
+        dims = pk.get("dims", {})
+        name = POCKET_NAMES.get(pk.get("type"), "pocket")
+        width, radius, depth = dims.get("widthMm"), dims.get("cornerRadiusMm"), dims.get("depthMm")
+        limits = [v for v in (width, 2 * radius if radius else None) if v]
+        if depth and limits and pk.get("type") != "POCKET_THROUGH":
+            tool = min(limits)
+            if depth > POCKET_DEPTH_RATIO * tool:
+                issues.append(_issue(
+                    "DEEP_POCKET", "warning",
+                    f"{name.capitalize()} is {depth:.2f} mm deep for a Ø{tool:.2f} mm cutter at most "
+                    f"({depth / tool:.1f}× diameter, over {POCKET_DEPTH_RATIO:g}×). Needs a long-reach tool and slow passes.",
+                    f"Make it shallower, or open the corners/width so a larger cutter fits (depth ≤ {POCKET_DEPTH_RATIO:g} × cutter).",
+                    feature="pocket", faces=pk.get("faces", ()),
+                ))
+        if width is not None and width < NARROW_SLOT_MM:
+            issues.append(_issue(
+                "NARROW_SLOT", "warning",
+                f"{name.capitalize()} is {width:.2f} mm wide, under {NARROW_SLOT_MM:g} mm: it needs a small, fragile cutter.",
+                f"Widen it to {NARROW_SLOT_MM:g} mm or more if the size isn't critical.",
+                feature="pocket", faces=pk.get("faces", ()),
+            ))
+    return issues
+
+
+def _hole_wall_issues(holes: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """HOLE_PROXIMITY (once per pair) and HOLE_EDGE from the walls cnc_analysis measured."""
+    issues: List[Dict[str, Any]] = []
+    pairs = set()
+    for i, h in enumerate(holes):
+        d = h["diameterMm"]
+        j = h.get("wallToHole")
+        wall = h.get("wallToHoleMm")
+        if wall is not None and j is not None and 0 <= j < len(holes) and frozenset((i, j)) not in pairs:
+            pairs.add(frozenset((i, j)))
+            other = holes[j]
+            # Each side measures its own thinnest point; the pair's wall is the thinner one
+            if other.get("wallToHole") == i and other.get("wallToHoleMm") is not None:
+                wall = min(wall, other["wallToHoleMm"])
+            small = min(d, other["diameterMm"])
+            limit = HOLE_WALL_MIN_RATIO * small
+            if wall < limit:
+                error = wall < HOLE_WALL_ERROR_RATIO * small
+                issues.append(_issue(
+                    "HOLE_PROXIMITY", "error" if error else "warning",
+                    f"Wall between the Ø{d:.2f} and Ø{other['diameterMm']:.2f} mm holes is {wall:.2f} mm, "
+                    f"below the {limit:.2f} mm minimum ({HOLE_WALL_MIN_RATIO:g} × Ø{small:.2f}). "
+                    "Risk of breakthrough and a weak section.",
+                    "Move the holes apart or reduce their diameter.",
+                    feature="hole",
+                    faces=list(h.get("faces", ())) + list(other.get("faces", ())),
+                ))
+        edge = h.get("wallToEdgeMm")
+        limit = HOLE_WALL_MIN_RATIO * d
+        if edge is not None and edge < limit:
+            issues.append(_issue(
+                "HOLE_EDGE", "warning",
+                f"Ø{d:.2f} mm hole has {edge:.2f} mm of material to the nearest outside face, "
+                f"below the {limit:.2f} mm minimum ({HOLE_WALL_MIN_RATIO:g} × Ø). "
+                "The wall may bulge or tear out while drilling.",
+                "Move the hole away from the edge or reduce its diameter.",
+                feature="hole",
+                faces=list(h.get("faces", ())) + list(h.get("wallToEdgeFaces", ())),
+            ))
+    return issues
+
+
 def run_cnc_dfm(
     process: str,
     bbox: Tuple[float, float, float],
@@ -423,9 +508,13 @@ def run_cnc_dfm(
     body_count: int,
     stock: Optional[Dict[str, Any]],
     faces: Optional[Dict[str, Sequence[int]]] = None,
+    hole_features: Sequence[Dict[str, Any]] = (),
+    pockets: Sequence[Dict[str, Any]] = (),
 ) -> List[Dict[str, Any]]:
     """`faces` (optional): whole-shape face ids for "tightRadius", "sharpCorners",
-    "thinWall" and "undercut"; each hole carries its own "faces"."""
+    "thinWall" and "undercut"; each hole carries its own "faces".
+    `hole_features` (optional): typed hole groups from cnc_analysis (CAM-1a).
+    `pockets` (optional): pockets, slots and shoulders from cnc_analysis (CAM-1b)."""
     faces = faces or {}
     issues: List[Dict[str, Any]] = []
 
@@ -521,6 +610,22 @@ def run_cnc_dfm(
                 faces=h.get("faces", ()),
             ))
 
+    issues.extend(_hole_wall_issues(holes))
+
+    for hf in hole_features:
+        dims = hf.get("dims", {})
+        cd, depth = dims.get("cboreDiameterMm"), dims.get("cboreDepthMm")
+        if hf.get("type") == "HOLE_CBORE" and cd and depth and depth > cd:
+            issues.append(_issue(
+                "CBORE_DEPTH", "warning",
+                f"Ø{cd:.2f} mm counterbore is {depth:.2f} mm deep, deeper than its diameter; "
+                "needs a long-reach counterbore tool.",
+                "Keep counterbore depth at or under its diameter.",
+                feature="hole", faces=hf.get("faces", ()),
+            ))
+
+    issues.extend(_pocket_issues(pockets))
+
     if min_internal_radius_mm is not None and min_internal_radius_mm < 1.0:
         issues.append(_issue(
             "TIGHT_INTERNAL_RADIUS", "warning",
@@ -599,6 +704,60 @@ def face_features(
     if process == "cnc_turning" and turning and turning.get("faces"):
         out.append({"kind": "turned", "label": "Turned surface", "faces": list(turning["faces"])})
     return [f for f in out if f["faces"]]
+
+
+GEOMETRY_BUDGET = 30000        # numbers in all outline loops together (~250 KB stored)
+
+
+def typed_features(geom: Dict[str, Any], process: str, setup_directions: Sequence[str]) -> List[Dict[str, Any]]:
+    """Numbered machining features for the viewer and the CAM plan (CAM-1a,
+    docs/vendor-cam-dfm-plan.md): a FACE per setup that has stock faces, the
+    OUTER_PROFILE around the first setup's axis, the pockets/slots/shoulders
+    (CAM-1b), then every hole feature. Each may carry "geometry" for toolpaths
+    (CAM-5a): FACE the part box, the profile and pockets outline loops, holes an
+    entry point and axis.
+    Ids are F0, F1, … in that order. Turned parts get only their holes."""
+    out: List[Dict[str, Any]] = []
+    box = geom.get("boxMm")
+    if process != "cnc_turning":
+        stock_faces = geom.get("stockFaces", {})
+        for d in setup_directions:
+            s = stock_faces.get(d)
+            if s and s["faces"]:
+                f = {"type": "FACE", "direction": d, "faces": s["faces"], "dims": {"areaMm2": s["areaMm2"]}}
+                if box:
+                    f["geometry"] = {"box": box}
+                out.append(f)
+        main = setup_directions[0] if setup_directions else "+Z"
+        profile = geom.get("outerProfile", {}).get(main[1], [])
+        if profile:
+            f = {"type": "OUTER_PROFILE", "direction": main, "faces": profile, "dims": {}}
+            path = geom.get("outerProfilePaths", {}).get(main[1])
+            if path and box:
+                f["geometry"] = {**path, "box": box}
+            out.append(f)
+        for pk in geom.get("pockets", []):
+            f = {"type": pk["type"], "direction": pk["direction"], "faces": pk["faces"], "dims": pk["dims"]}
+            if pk.get("geometry"):
+                f["geometry"] = pk["geometry"]
+            out.append(f)
+    for hf in geom.get("holeFeatures", []):
+        f = {"type": hf["type"], "direction": hf.get("direction"), "faces": hf["faces"], "dims": hf["dims"]}
+        if hf.get("geometry"):
+            f["geometry"] = hf["geometry"]
+        out.append(f)
+    # The analysis is stored in one Firestore document (1 MB): past the budget the
+    # biggest outlines go first; their ops show as "not simulated" in the CAM tab
+    def size(f):
+        g = f.get("geometry", {})
+        return sum(len(lp["pts"]) for lp in g.get("loops", [])) + sum(len(t["pts"]) for t in g.get("tilts", []))
+    total = sum(size(f) for f in out)
+    for f in sorted(out, key=size, reverse=True):
+        if total <= GEOMETRY_BUDGET:
+            break
+        total -= size(f)
+        f.pop("geometry", None)
+    return [{"id": f"F{i}", **f} for i, f in enumerate(out)]
 
 
 def build_cnc_report(geom: Dict[str, Any]) -> Dict[str, Any]:
@@ -681,6 +840,8 @@ def build_cnc_report(geom: Dict[str, Any]) -> Dict[str, Any]:
         geom.get("bodyCount", 1),
         stock,
         faces=_issue_faces(geom, sharp_edges),
+        hole_features=geom.get("holeFeatures", ()),
+        pockets=geom.get("pockets", ()) if process != "cnc_turning" else (),
     )
 
     return {
@@ -726,4 +887,5 @@ def build_cnc_report(geom: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "dfm": dfm,
         "faceFeatures": face_features(geom, process, sharp_edges),
+        "featuresV2": typed_features(geom, process, setup_directions),
     }
