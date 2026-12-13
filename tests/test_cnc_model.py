@@ -187,6 +187,78 @@ class DfmTest(unittest.TestCase):
         self.assertEqual(issues["DEEP_HOLE"]["severity"], "error")
         self.assertTrue(issues["THIN_WALL"]["blocking"])
 
+    def test_hole_walls_proximity_pairs_and_edge(self):
+        holes = [
+            {"diameterMm": 2.5, "depthMm": 10, "through": True, "faces": [1], "wallToHole": 1, "wallToHoleMm": 1.1},
+            {"diameterMm": 3.0, "depthMm": 10, "through": True, "faces": [2], "wallToHole": 0, "wallToHoleMm": 1.0},
+            {"diameterMm": 4.0, "depthMm": 10, "through": True, "faces": [3], "wallToEdgeMm": 0.8, "wallToEdgeFaces": [9]},
+            {"diameterMm": 4.0, "depthMm": 10, "through": True, "faces": [4], "wallToEdgeMm": 2.0},
+        ]
+        issues = cnc_model._hole_wall_issues(holes)
+        prox = [i for i in issues if i["code"] == "HOLE_PROXIMITY"]
+        self.assertEqual(len(prox), 1)  # one per pair, the thinner side wins
+        self.assertEqual(prox[0]["severity"], "warning")
+        self.assertIn("is 1.00 mm, below the 1.25 mm minimum (0.5 × Ø2.50)", prox[0]["message"])
+        self.assertEqual(prox[0]["faces"], [1, 2])
+        edge = [i for i in issues if i["code"] == "HOLE_EDGE"]
+        self.assertEqual([i["faces"] for i in edge], [[3, 9]])  # 2.0 mm is exactly the limit: clean
+
+    def test_hole_proximity_error_below_quarter_diameter(self):
+        holes = [
+            {"diameterMm": 4.0, "depthMm": 5, "through": True, "wallToHole": 1, "wallToHoleMm": 0.9},
+            {"diameterMm": 4.0, "depthMm": 5, "through": True},
+        ]
+        self.assertEqual(self._dfm(holes=holes)["HOLE_PROXIMITY"]["severity"], "error")
+
+    def test_deep_counterbore_warns(self):
+        cbore = lambda depth: {"type": "HOLE_CBORE", "faces": [5, 6],
+                               "dims": {"diameterMm": 5, "cboreDiameterMm": 8, "cboreDepthMm": depth}}
+        issues = self._dfm(hole_features=[cbore(10)])
+        self.assertEqual(issues["CBORE_DEPTH"]["faces"], [5, 6])
+        self.assertNotIn("CBORE_DEPTH", self._dfm(hole_features=[cbore(8)]))
+
+    def test_pocket_rules(self):
+        pk = lambda kind, **dims: {"type": kind, "faces": [3], "dims": dims}
+        issues = cnc_model._pocket_issues([
+            pk("POCKET_STD", depthMm=25, widthMm=20, cornerRadiusMm=3),   # 25 > 4 × Ø6 → deep
+            pk("POCKET_STD", depthMm=20, widthMm=20, cornerRadiusMm=3),   # 20 ≤ 24: fine
+            pk("SLOT", depthMm=6, widthMm=2.5),                            # narrow, and 6 ≤ 10: not deep
+            pk("POCKET_THROUGH", depthMm=50, widthMm=5),                   # through: cut from both sides, no depth rule
+            pk("SHOULDER", depthMm=6),                                     # nothing measured: no check
+        ])
+        self.assertEqual([i["code"] for i in issues], ["DEEP_POCKET", "NARROW_SLOT"])
+        self.assertIn("Ø6.00 mm cutter", issues[0]["message"])
+        self.assertTrue(all(i["severity"] == "warning" and i["faces"] == [3] for i in issues))
+
+    def test_geometry_budget_drops_biggest_outlines_first(self):
+        loop = lambda n: {"loops": [{"pts": [0.0] * n}]}
+        geom = {
+            "stockFaces": {},
+            "outerProfile": {},
+            "pockets": [
+                {"type": "POCKET_STD", "direction": "+Z", "faces": [1], "dims": {}, "geometry": loop(cnc_model.GEOMETRY_BUDGET)},
+                {"type": "SLOT", "direction": "+Z", "faces": [2], "dims": {}, "geometry": loop(300)},
+            ],
+            "holeFeatures": [{"type": "HOLE_STD", "direction": "+Z", "faces": [3], "dims": {}, "geometry": {"entry": [0, 0, 0], "axis": [0, 0, -1]}}],
+        }
+        feats = cnc_model.typed_features(geom, "cnc_machining_3axis", ["+Z"])
+        self.assertNotIn("geometry", feats[0])
+        self.assertIn("geometry", feats[1])
+        self.assertIn("geometry", feats[2])
+
+    def test_typed_features_order_and_ids(self):
+        geom = {
+            "stockFaces": {"+Z": {"faces": [1], "areaMm2": 10.0}, "+X": {"faces": [2], "areaMm2": 4.0}},
+            "outerProfile": {"X": [2], "Y": [3], "Z": [2, 3, 4, 5]},
+            "pockets": [{"type": "SLOT", "direction": "+Z", "faces": [6], "dims": {"depthMm": 4}}],
+            "holeFeatures": [{"type": "HOLE_STD", "direction": "+Z", "faces": [7], "dims": {"diameterMm": 3}}],
+        }
+        feats = cnc_model.typed_features(geom, "cnc_machining_3axis", ["+Z", "-Z"])
+        self.assertEqual([(f["id"], f["type"]) for f in feats], [("F0", "FACE"), ("F1", "OUTER_PROFILE"), ("F2", "SLOT"), ("F3", "HOLE_STD")])
+        self.assertEqual(feats[1]["faces"], [2, 3, 4, 5])  # profile around the first setup's axis
+        turned = cnc_model.typed_features(geom, "cnc_turning", ["chuck-A"])
+        self.assertEqual([f["type"] for f in turned], ["HOLE_STD"])
+
     def test_oversize_part_is_blocking(self):
         self.assertTrue(self._dfm(bbox=(1200, 100, 100))["EXCEEDS_MACHINE_ENVELOPE"]["blocking"])
 
